@@ -14,6 +14,14 @@ source=("$pkgname::git+$url.git")
 sha256sums=('SKIP')
 options=('!debug')
 
+prepare() {
+    cd "$srcdir/$pkgname"
+
+    # Fix Go compile error: constant 0.004*44100 = 176.4 can't convert to int
+    sed -i 's|attack := int(0.004 \* float64(sampleRate))|attack := int(math.Round(0.004 * float64(sampleRate)))|' \
+        internal/game/audio.go
+}
+
 build() {
     cd "$srcdir/$pkgname"
 
