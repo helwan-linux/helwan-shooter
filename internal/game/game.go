@@ -2,8 +2,6 @@
 package game
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image/color"
@@ -17,9 +15,7 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/audio"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
 const (
@@ -58,6 +54,8 @@ const (
 	fastTarget
 	ammoTarget
 	fadingTarget
+	freezeTarget
+	bombTarget
 )
 
 type target struct {
@@ -68,6 +66,11 @@ type target struct {
 	hp, maxHP int
 	visible   bool
 	phase     float64
+	age       float64 // seconds since the target appeared
+	hitFlash  float64 // short white flash after taking damage
+	aux       float64 // world-specific behaviour timer
+	enraged   bool    // bosses only
+	stage     int     // bosses only: reinforcement stages already triggered
 }
 
 type impactEffect struct {
@@ -121,6 +124,22 @@ type LeaderboardEntry struct {
 	Score int    `json:"score"`
 }
 
+type achievementDef struct {
+	id, title, desc string
+}
+
+var achievementDefs = []achievementDef{
+	{"score_1k", "High Roller", "Score 1,000+ points in a single run"},
+	{"combo_5", "Combo Master", "Reach a 5x combo"},
+	{"combo_15", "Unstoppable", "Reach a 15x combo"},
+	{"perfect_5", "Dead Eye", "Land 5 perfect center shots in one run"},
+	{"boss_1", "Giant Slayer", "Defeat your first boss"},
+	{"three_stars", "Perfectionist", "Earn 3 stars on any stage"},
+	{"survivor", "Last One Standing", "Score 2,500+ points in Survival Mode"},
+	{"world_5", "Veteran", "Clear World 5 and enter the Quantum Lab"},
+	{"matrix_beat", "Transcendent", "Beat The Matrix"},
+}
+
 type Game struct {
 	screen gameScreen
 	save   saveData
@@ -140,11 +159,23 @@ type Game struct {
 	ammo          int
 	combo         int
 	maxCombo      int
+	perfects      int
 	survivalMode  bool
 	survivalLives int
+	survivalWave  int
 	dailySeed     int64
 
 	timer           float64
+	timerMax        float64
+	freezeLeft      float64
+	pendingMinions  int
+	timeBonus       int
+	lastStars       int
+	lastAccuracy    int
+	newBest         bool
+	resultStart     float64
+	gameOverReason  string
+	kick            float64
 	lastTick        time.Time
 	currentWorldCfg WorldConfigJSON
 	currentLevelCfg LevelConfigJSON
@@ -152,6 +183,9 @@ type Game struct {
 	targets   []target
 	effects   []impactEffect
 	particles []particle
+
+	fx    fxState
+	scene *ebiten.Image
 
 	shakeDuration  float64
 	shakeIntensity float32
@@ -163,6 +197,8 @@ type Game struct {
 	messageTill      time.Time
 	audioContext     *audio.Context
 	musicPlayer      *audio.Player
+	bossPlayer       *audio.Player
+	sfx              []*audio.Player
 	localLeaderboard []LeaderboardEntry
 	playerData       PlayerData
 	playerNameInput  string
@@ -182,16 +218,16 @@ var worldNames = []string{
 }
 
 var worldDescriptions = []string{
-	"Warm-up range with infinite ammunition.",
-	"Neon skyline and faster targets.",
-	"Alien atmosphere and fading targets.",
-	"Frozen battlefield with limited ammunition.",
-	"Volcanic arena and the final challenge.",
-	"Subatomic instability and fast anomalies.",
-	"Heavy industrial automated machinery.",
-	"Zero-g orbital station and drifting hazards.",
-	"Electrical discharge and rapid energy shifts.",
-	"The ultimate transcendent core challenge.",
+	"Warm-up range. Infinite ammo.",
+	"Neon skyline. Fast, armored targets.",
+	"Targets fade in and out of sight.",
+	"Slippery targets and scarce ammo.",
+	"Stealth targets and a fiery boss.",
+	"Targets blink and teleport.",
+	"Armored machines and bombs.",
+	"Zero-g drift. Hazards everywhere.",
+	"Lightning storm. Rapid shifts.",
+	"The ultimate transcendent core.",
 }
 
 func New() *Game {
@@ -412,16 +448,103 @@ func (g *Game) recordCurrentScore() {
 	}
 }
 
+func (g *Game) triggerMessage(text string) {
+	g.message = text
+	g.messageTill = time.Now().Add(1800 * time.Millisecond)
+}
+
+func (g *Game) buttonClicked(x, y, w, h int) bool {
+	return g.clickPressed &&
+		g.clickX >= x && g.clickX <= x+w &&
+		g.clickY >= y && g.clickY <= y+h
+}
+
+func (g *Game) updateNameScreen() {
+	for _, r := range ebiten.AppendInputChars(nil) {
+		if unicode.IsPrint(r) && r != '\n' && r != '\r' && len([]rune(g.playerNameInput)) < 20 {
+			g.playerNameInput += string(r)
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyBackspace) {
+		runes := []rune(g.playerNameInput)
+		if len(runes) > 0 {
+			g.playerNameInput = string(runes[:len(runes)-1])
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) || g.buttonClicked(400, 390, 200, 52) {
+		name := strings.TrimSpace(g.playerNameInput)
+		if name == "" {
+			g.triggerMessage("TYPE YOUR NAME FIRST")
+			return
+		}
+		g.activatePlayer(name)
+	}
+}
+
+func (g *Game) updateMenu() {
+	if g.buttonClicked(400, 190, 200, 45) {
+		g.startLevel(g.save.UnlockedLevel)
+	} else if g.buttonClicked(400, 245, 200, 45) {
+		g.screen = worldScreen
+	} else if g.buttonClicked(400, 300, 200, 45) {
+		g.startSurvivalMode()
+	} else if g.buttonClicked(400, 355, 200, 45) {
+		g.screen = leaderboardScreen
+	} else if g.buttonClicked(400, 410, 200, 45) {
+		g.screen = achievementsScreen
+	} else if g.buttonClicked(400, 465, 200, 45) {
+		g.screen = settingsScreen
+	} else if g.buttonClicked(400, 520, 200, 38) {
+		g.playerNameInput = ""
+		g.screen = nameScreen
+	}
+}
+
+func (g *Game) updatePause() {
+	if g.buttonClicked(400, 355, 200, 52) {
+		g.screen = playScreen
+		g.lastTick = time.Now()
+	} else if g.buttonClicked(400, 420, 200, 52) {
+		g.screen = menuScreen
+	}
+}
+
+func (g *Game) updateAchievements() {
+	if g.buttonClicked(400, 510, 200, 45) {
+		g.screen = menuScreen
+	}
+}
+
+func (g *Game) updateLeaderboard() {
+	if g.buttonClicked(400, 510, 200, 45) {
+		g.screen = menuScreen
+	}
+}
+
+func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
+	return screenW, screenH
+}
+
 func (g *Game) triggerScreenShake(duration float64, intensity float32) {
+	if g.shakeDuration > 0 && intensity < g.shakeIntensity {
+		return
+	}
 	g.shakeDuration = duration
 	g.shakeIntensity = intensity
 }
 
 func (g *Game) spawnParticles(x, y float32, col color.RGBA, count int) {
+	g.spawnParticlesEx(x, y, col, count, 4.0)
+}
+
+func (g *Game) spawnParticlesEx(x, y float32, col color.RGBA, count int, maxSpeed float64) {
+	if len(g.particles) > 700 {
+		return
+	}
 	for i := 0; i < count; i++ {
 		angle := rand.Float64() * math.Pi * 2
-		speed := 1.0 + rand.Float64()*4.0
-		life := 0.2 + rand.Float64()*0.3
+		speed := 1.0 + rand.Float64()*maxSpeed
+		life := 0.3 + rand.Float64()*0.5
 		g.particles = append(g.particles, particle{
 			x:       x,
 			y:       y,
@@ -435,21 +558,46 @@ func (g *Game) spawnParticles(x, y float32, col color.RGBA, count int) {
 	}
 }
 
-func (g *Game) checkAchievements() {
-	if g.score >= 1000 && !g.save.Achievements["score_1k"] {
-		g.save.Achievements["score_1k"] = true
-		g.triggerMessage("ACHIEVEMENT: HIGH ROLLER (1000+ PTS)")
+// unlockAchievement marks an achievement as earned. It returns true when the
+// achievement was newly unlocked.
+func (g *Game) unlockAchievement(id string) bool {
+	if g.save.Achievements == nil {
+		g.save.Achievements = make(map[string]bool)
 	}
-	if g.maxCombo >= 5 && !g.save.Achievements["combo_5"] {
-		g.save.Achievements["combo_5"] = true
-		g.triggerMessage("ACHIEVEMENT: COMBO MASTER (5x COMBO)")
+	if g.save.Achievements[id] {
+		return false
 	}
-	g.saveProgress()
+	g.save.Achievements[id] = true
+	for _, a := range achievementDefs {
+		if a.id == id {
+			g.triggerMessage("ACHIEVEMENT: " + strings.ToUpper(a.title))
+			g.fx.flashScreen(colGold, 0.4)
+			break
+		}
+	}
+	return true
 }
 
-func (g *Game) triggerMessage(text string) {
-	g.message = text
-	g.messageTill = time.Now().Add(1800 * time.Millisecond)
+func (g *Game) checkAchievements() {
+	changed := false
+	if g.score >= 1000 && g.unlockAchievement("score_1k") {
+		changed = true
+	}
+	if g.maxCombo >= 5 && g.unlockAchievement("combo_5") {
+		changed = true
+	}
+	if g.maxCombo >= 15 && g.unlockAchievement("combo_15") {
+		changed = true
+	}
+	if g.perfects >= 5 && g.unlockAchievement("perfect_5") {
+		changed = true
+	}
+	if g.survivalMode && g.score >= 2500 && g.unlockAchievement("survivor") {
+		changed = true
+	}
+	if changed {
+		g.saveProgress()
+	}
 }
 
 func (g *Game) startLevel(level int) {
@@ -475,8 +623,12 @@ func (g *Game) startLevel(level int) {
 	}
 
 	g.resetMatchState()
-	g.message = fmt.Sprintf("WORLD %d - STAGE %d", g.world, (level-1)%levelsPerWorld+1)
-	g.messageTill = time.Now().Add(2 * time.Second)
+	msg := fmt.Sprintf("WORLD %d - STAGE %d", g.world, idx+1)
+	if g.currentLevelCfg.IsBoss {
+		msg += "  -  BOSS FIGHT!"
+	}
+	g.message = msg
+	g.messageTill = time.Now().Add(2200 * time.Millisecond)
 
 	g.createTargets()
 	g.screen = playScreen
@@ -485,21 +637,23 @@ func (g *Game) startLevel(level int) {
 func (g *Game) startSurvivalMode() {
 	g.survivalMode = true
 	g.survivalLives = 3
+	g.survivalWave = 0
 	g.level = 1
 	g.world = 1
 	g.loadWorldConfig(1)
 	g.currentLevelCfg = LevelConfigJSON{
-		Level:       99,
-		Speed:       4.5,
-		Waves:       999,
-		TargetTypes: []string{"normal", "fast", "fading", "armored", "hazard"},
-		IsBoss:      false,
+		Level: 99,
+		Speed: 3.0,
+		Waves: 999,
+		TargetTypes: []string{
+			"normal", "normal", "fast", "fast", "fading", "armored",
+			"hazard", "hazard", "bonus", "bomb", "freeze",
+		},
+		IsBoss: false,
 	}
 
 	g.resetMatchState()
-	g.timer = 60.0
-	g.ammo = 999
-	g.triggerMessage("SURVIVAL MODE: 3 LIVES - SURVIVE!")
+	g.triggerMessage("SURVIVAL: 3 LIVES - HOW LONG CAN YOU LAST?")
 	g.createTargets()
 	g.screen = playScreen
 }
@@ -510,6 +664,14 @@ func (g *Game) resetMatchState() {
 	g.hits = 0
 	g.combo = 0
 	g.maxCombo = 0
+	g.perfects = 0
+	g.freezeLeft = 0
+	g.pendingMinions = 0
+	g.timeBonus = 0
+	g.kick = 0
+	g.shakeDuration = 0
+	g.gameOverReason = ""
+
 	g.ammo = g.currentWorldCfg.Ammo
 	if g.ammo <= 0 {
 		g.ammo = 30
@@ -524,11 +686,13 @@ func (g *Game) resetMatchState() {
 		g.ammo = 999
 		g.timer = 60.0
 	}
+	g.timerMax = g.timer
 
 	g.lastTick = time.Now()
 	g.targets = nil
 	g.effects = nil
 	g.particles = nil
+	g.fx.popups = nil
 }
 
 func (g *Game) createTargets() {
@@ -543,11 +707,15 @@ func (g *Game) createTargets() {
 		if hp <= 0 {
 			hp = 5
 		}
+		if g.world > 1 {
+			// Bosses take many accurate hits, so they come with extra ammunition.
+			g.ammo += hp * 2
+		}
 		g.targets = append(g.targets, target{
 			x:       screenW / 2,
 			y:       330,
-			vx:      1.2 + float64(g.world)*0.25,
-			vy:      0.8 + float64(g.world)*0.15,
+			vx:      1.0 + float64(g.world)*0.18,
+			vy:      0.7 + float64(g.world)*0.10,
 			radius:  80,
 			kind:    bossTarget,
 			hp:      hp,
@@ -562,7 +730,13 @@ func (g *Game) createTargets() {
 
 func (g *Game) spawnTargetWave() {
 	g.targets = nil
-	count := 3 + g.world/2 + g.wave - 1
+	count := 3 + g.world/3 + g.wave - 1
+	if g.survivalMode {
+		count = 4 + g.survivalWave/2
+		if count > 9 {
+			count = 9
+		}
+	}
 	speed := g.currentLevelCfg.Speed
 
 	types := g.currentLevelCfg.TargetTypes
@@ -576,10 +750,16 @@ func (g *Game) spawnTargetWave() {
 			radius = 22
 		}
 
-		tKind := normalTarget
-		chosenTypeStr := types[i%len(types)]
+		chosen := types[i%len(types)]
+		if g.survivalMode {
+			chosen = types[rand.Intn(len(types))]
+			if i == 0 {
+				chosen = "normal"
+			}
+		}
 
-		switch chosenTypeStr {
+		tKind := normalTarget
+		switch chosen {
 		case "bonus":
 			tKind = bonusTarget
 			radius = 23
@@ -598,10 +778,24 @@ func (g *Game) spawnTargetWave() {
 		case "fading":
 			tKind = fadingTarget
 			radius = 24
+		case "freeze":
+			tKind = freezeTarget
+			radius = 24
+		case "bomb":
+			tKind = bombTarget
+			radius = 26
 		}
 
 		vx := (rand.Float64()*2 - 1) * speed
 		vy := (rand.Float64()*2 - 1) * speed * 0.8
+		minSpeed := speed * 0.35
+		if math.Abs(vx) < minSpeed {
+			if vx < 0 {
+				vx = -minSpeed
+			} else {
+				vx = minSpeed
+			}
+		}
 		hp := 1
 		if tKind == armoredTarget {
 			hp = 2
@@ -611,9 +805,25 @@ func (g *Game) spawnTargetWave() {
 			vy *= 1.35
 		}
 
-		t := target{
-			x:       float64(100 + rand.Intn(screenW-200)),
-			y:       float64(150 + rand.Intn(screenH-235)),
+		var px, py float64
+		for try := 0; try < 25; try++ {
+			px = float64(100 + rand.Intn(screenW-200))
+			py = float64(160 + rand.Intn(screenH-250))
+			free := true
+			for _, o := range g.targets {
+				if math.Hypot(o.x-px, o.y-py) < float64(radius+o.radius)+24 {
+					free = false
+					break
+				}
+			}
+			if free {
+				break
+			}
+		}
+
+		g.targets = append(g.targets, target{
+			x:       px,
+			y:       py,
 			vx:      vx,
 			vy:      vy,
 			radius:  radius,
@@ -622,19 +832,99 @@ func (g *Game) spawnTargetWave() {
 			maxHP:   hp,
 			visible: true,
 			phase:   rand.Float64() * math.Pi * 2,
-		}
-
-		g.targets = append(g.targets, t)
+			aux:     1.0 + rand.Float64()*2.5,
+		})
 	}
+
+	// A wave must always contain something the player can shoot.
+	live := false
+	for _, t := range g.targets {
+		if t.kind != hazardTarget {
+			live = true
+			break
+		}
+	}
+	if !live && len(g.targets) > 0 {
+		g.targets[0].kind = normalTarget
+		g.targets[0].radius = 24
+	}
+}
+
+func (g *Game) spawnMinions(n int) {
+	for i := 0; i < n; i++ {
+		kind := ammoTarget
+		if i%2 == 1 || g.world == 1 {
+			kind = bonusTarget
+		}
+		g.targets = append(g.targets, target{
+			x:       float64(140 + rand.Intn(screenW-280)),
+			y:       float64(180 + rand.Intn(330)),
+			vx:      (rand.Float64()*2 - 1) * 2.2,
+			vy:      (rand.Float64()*2 - 1) * 1.8,
+			radius:  24,
+			kind:    kind,
+			hp:      1,
+			maxHP:   1,
+			visible: true,
+			phase:   rand.Float64() * math.Pi * 2,
+		})
+	}
+	g.triggerMessage("REINFORCEMENT TARGETS!")
+}
+
+func (g *Game) countLive() int {
+	n := 0
+	for i := range g.targets {
+		if g.targets[i].kind != hazardTarget {
+			n++
+		}
+	}
+	return n
+}
+
+func (g *Game) removeTarget(i int) {
+	g.targets = append(g.targets[:i], g.targets[i+1:]...)
+}
+
+func (g *Game) bossSpeedScale(t *target) float64 {
+	s := 1.0
+	if t.enraged {
+		s = 1.35
+	}
+	if t.maxHP > 0 {
+		s += (1 - float64(t.hp)/float64(t.maxHP)) * 0.35
+	}
+	return s
 }
 
 func (g *Game) Update() error {
 	g.syncMusic()
+	g.updateSfx()
+
+	const dt = 1.0 / 60.0
+	g.fx.update(dt, g.ambientWorld())
+
+	if g.kick > 0 {
+		g.kick -= dt * 6
+		if g.kick < 0 {
+			g.kick = 0
+		}
+	}
+
+	if g.screen == playScreen {
+		ebiten.SetCursorMode(ebiten.CursorModeHidden)
+	} else {
+		ebiten.SetCursorMode(ebiten.CursorModeVisible)
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyF11) {
+		ebiten.SetFullscreen(!ebiten.IsFullscreen())
+	}
 
 	if g.shakeDuration > 0 {
-		g.shakeDuration -= 1.0 / 60.0
-		if g.shakeDuration < 0 {
+		g.shakeDuration -= dt
+		if g.shakeDuration <= 0 {
 			g.shakeDuration = 0
+			g.shakeIntensity = 0
 		}
 	}
 
@@ -642,7 +932,9 @@ func (g *Game) Update() error {
 		p := &g.particles[i]
 		p.x += p.vx
 		p.y += p.vy
-		p.life -= 1.0 / 60.0
+		p.vx *= 0.985
+		p.vy = p.vy*0.985 + 0.06
+		p.life -= dt
 		if p.life <= 0 {
 			g.particles = append(g.particles[:i], g.particles[i+1:]...)
 			continue
@@ -651,7 +943,7 @@ func (g *Game) Update() error {
 	}
 
 	for i := 0; i < len(g.effects); {
-		g.effects[i].age += 1.0 / 60.0
+		g.effects[i].age += dt
 		if g.effects[i].age >= g.effects[i].duration {
 			g.effects = append(g.effects[:i], g.effects[i+1:]...)
 			continue
@@ -714,57 +1006,10 @@ func (g *Game) Update() error {
 	return nil
 }
 
-func (g *Game) buttonClicked(x, y, w, h int) bool {
-	return g.clickPressed &&
-		g.clickX >= x && g.clickX <= x+w &&
-		g.clickY >= y && g.clickY <= y+h
-}
-
-func (g *Game) updateNameScreen() {
-	for _, r := range ebiten.AppendInputChars(nil) {
-		if unicode.IsPrint(r) && r != '\n' && r != '\r' && len([]rune(g.playerNameInput)) < 20 {
-			g.playerNameInput += string(r)
-		}
-	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyBackspace) {
-		runes := []rune(g.playerNameInput)
-		if len(runes) > 0 {
-			g.playerNameInput = string(runes[:len(runes)-1])
-		}
-	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) || g.buttonClicked(400, 390, 200, 52) {
-		name := strings.TrimSpace(g.playerNameInput)
-		if name == "" {
-			g.triggerMessage("TYPE YOUR NAME FIRST")
-			return
-		}
-		g.activatePlayer(name)
-	}
-}
-
-func (g *Game) updateMenu() {
-	if g.buttonClicked(400, 190, 200, 45) {
-		g.startLevel(g.save.UnlockedLevel)
-	} else if g.buttonClicked(400, 245, 200, 45) {
-		g.screen = worldScreen
-	} else if g.buttonClicked(400, 300, 200, 45) {
-		g.startSurvivalMode()
-	} else if g.buttonClicked(400, 355, 200, 45) {
-		g.screen = leaderboardScreen
-	} else if g.buttonClicked(400, 410, 200, 45) {
-		g.screen = achievementsScreen
-	} else if g.buttonClicked(400, 465, 200, 45) {
-		g.screen = settingsScreen
-	} else if g.buttonClicked(400, 520, 200, 38) {
-		g.playerNameInput = ""
-		g.screen = nameScreen
-	}
-}
-
 func (g *Game) updateWorlds() {
 	for i := 0; i < worldCount; i++ {
-		y := 135 + i*88
-		if g.buttonClicked(745, y-17, 120, 42) {
+		x, y, w, h := worldCardRect(i)
+		if g.buttonClicked(x, y, w, h) {
 			firstLevel := i*levelsPerWorld + 1
 			if g.save.UnlockedLevel >= firstLevel {
 				g.world = i + 1
@@ -774,7 +1019,7 @@ func (g *Game) updateWorlds() {
 		}
 	}
 
-	if g.buttonClicked(40, 575, 150, 45) {
+	if g.buttonClicked(40, 590, 150, 40) {
 		g.screen = menuScreen
 	}
 }
@@ -782,10 +1027,9 @@ func (g *Game) updateWorlds() {
 func (g *Game) updateLevels() {
 	for i := 0; i < levelsPerWorld; i++ {
 		level := (g.world-1)*levelsPerWorld + i + 1
-		x := 155 + (i%3)*235
-		y := 170 + (i/3)*135
+		x, y, w, h := levelCardRect(i)
 
-		if g.buttonClicked(x, y, 190, 62) {
+		if g.buttonClicked(x, y, w, h) {
 			if level <= g.save.UnlockedLevel {
 				g.startLevel(level)
 			}
@@ -793,7 +1037,7 @@ func (g *Game) updateLevels() {
 		}
 	}
 
-	if g.buttonClicked(40, 575, 150, 45) {
+	if g.buttonClicked(40, 590, 150, 40) {
 		g.screen = worldScreen
 	}
 }
@@ -807,9 +1051,34 @@ func (g *Game) updatePlaying() {
 		dt = 0.1
 	}
 
-	g.timer -= dt
+	frozen := g.freezeLeft > 0
+	if frozen {
+		g.freezeLeft -= dt
+		if g.freezeLeft < 0 {
+			g.freezeLeft = 0
+		}
+	} else {
+		g.timer -= dt
+	}
 
-	if g.timer <= 0 || (!g.survivalMode && g.world > 1 && g.ammo <= 0 && len(g.targets) > 0) || (g.survivalMode && g.survivalLives <= 0) {
+	if g.pendingMinions > 0 {
+		g.spawnMinions(g.pendingMinions)
+		g.pendingMinions = 0
+	}
+
+	reason := ""
+	switch {
+	case g.survivalMode && g.survivalLives <= 0:
+		reason = "NO LIVES LEFT"
+	case g.timer <= 0:
+		reason = "TIME IS UP!"
+	case !g.survivalMode && g.world > 1 && g.ammo <= 0 && g.countLive() > 0:
+		reason = "OUT OF AMMUNITION!"
+	}
+	if reason != "" {
+		g.gameOverReason = reason
+		g.fx.flashScreen(colRed, 0.6)
+		g.checkAchievements()
 		g.recordCurrentScore()
 		g.saveProgress()
 		g.screen = gameOverScreen
@@ -820,17 +1089,49 @@ func (g *Game) updatePlaying() {
 		g.shoot(float64(g.clickX), float64(g.clickY))
 	}
 
+	phaseSpeed := 2.8 + float64(g.world)*0.25
 	for i := range g.targets {
 		t := &g.targets[i]
-		t.x += t.vx
-		t.y += t.vy
-		t.phase += dt * (2.8 + float64(g.world)*0.25)
-
-		if t.x < 90 || t.x > screenW-90 {
-			t.vx = -t.vx
+		t.age += dt
+		if t.hitFlash > 0 {
+			t.hitFlash -= dt
 		}
-		if t.y < 140 || t.y > screenH-75 {
-			t.vy = -t.vy
+		t.phase += dt * phaseSpeed
+
+		if !frozen {
+			sp := 1.0
+			if t.kind == bossTarget {
+				sp = g.bossSpeedScale(t)
+			}
+			t.x += t.vx * sp
+			t.y += t.vy * sp
+
+			if t.kind != bossTarget {
+				g.applyWorldBehaviour(t, dt)
+			}
+		}
+
+		marginX := 90.0
+		minY := 140.0
+		maxY := float64(screenH - 75)
+		if t.kind == bossTarget {
+			marginX = 100
+			minY = 195
+			maxY = float64(screenH - 125)
+		}
+		if t.x < marginX {
+			t.x = marginX
+			t.vx = math.Abs(t.vx)
+		} else if t.x > float64(screenW)-marginX {
+			t.x = float64(screenW) - marginX
+			t.vx = -math.Abs(t.vx)
+		}
+		if t.y < minY {
+			t.y = minY
+			t.vy = math.Abs(t.vy)
+		} else if t.y > maxY {
+			t.y = maxY
+			t.vy = -math.Abs(t.vy)
 		}
 
 		if t.kind == fadingTarget || (g.world == 3 && t.kind != bossTarget) {
@@ -842,15 +1143,44 @@ func (g *Game) updatePlaying() {
 		}
 	}
 
+	// Hazards cannot be cleared by shooting them, so once every other target
+	// is gone the remaining hazards are dodged for a small bonus.
+	if len(g.targets) > 0 && g.countLive() == 0 {
+		for _, h := range g.targets {
+			g.spawnParticlesEx(float32(h.x), float32(h.y), colGreen, 10, 2.5)
+			g.fx.addPopup(h.x, h.y-float64(h.radius), "DODGED +20", colGreen, 1)
+			g.score += 20
+		}
+		g.targets = nil
+	}
+
 	if len(g.targets) == 0 {
 		if g.survivalMode {
+			g.survivalWave++
 			g.score += 500
+			g.timer += 5
+			g.currentLevelCfg.Speed = math.Min(7.5, 3.0+0.3*float64(g.survivalWave))
+			msg := fmt.Sprintf("WAVE %d CLEARED!  +500 PTS  +5s", g.survivalWave)
+			if g.survivalWave%5 == 0 && g.survivalLives < 5 {
+				g.survivalLives++
+				msg = fmt.Sprintf("WAVE %d CLEARED!  EXTRA LIFE!", g.survivalWave)
+			}
 			g.spawnTargetWave()
-			g.triggerMessage("WAVE CLEARED! +500 PTS")
+			g.triggerMessage(msg)
+			g.fx.flashScreen(colGreen, 0.25)
+			g.soundWin()
 		} else if g.wave < g.wavesTotal {
 			g.wave++
-			g.message = fmt.Sprintf("WAVE %d / %d", g.wave, g.wavesTotal)
-			g.messageTill = time.Now().Add(1300 * time.Millisecond)
+			g.score += 100
+			g.timer += 3
+			msg := fmt.Sprintf("WAVE %d / %d   +100 PTS  +3s", g.wave, g.wavesTotal)
+			if g.world > 1 {
+				g.ammo += 3
+				msg += "  +3 AMMO"
+			}
+			g.message = msg
+			g.messageTill = time.Now().Add(1500 * time.Millisecond)
+			g.fx.flashScreen(colCyan, 0.2)
 			g.spawnTargetWave()
 		} else {
 			g.finishLevel()
@@ -858,12 +1188,34 @@ func (g *Game) updatePlaying() {
 	}
 }
 
-func (g *Game) updatePause() {
-	if g.buttonClicked(400, 355, 200, 52) {
-		g.screen = playScreen
-		g.lastTick = time.Now()
-	} else if g.buttonClicked(400, 420, 200, 52) {
-		g.screen = menuScreen
+// applyWorldBehaviour gives some worlds their own movement quirks.
+func (g *Game) applyWorldBehaviour(t *target, dt float64) {
+	if g.survivalMode {
+		return
+	}
+	switch g.world {
+	case 4:
+		// Frozen Base: slippery targets that change direction suddenly.
+		t.aux -= dt
+		if t.aux <= 0 {
+			t.aux = 1.0 + rand.Float64()*1.8
+			a := (rand.Float64()*2 - 1) * 0.9
+			c, s := math.Cos(a), math.Sin(a)
+			t.vx, t.vy = t.vx*c-t.vy*s, t.vx*s+t.vy*c
+		}
+	case 6:
+		// Quantum Lab: targets blink to a nearby position.
+		t.aux -= dt
+		if t.aux <= 0 {
+			t.aux = 1.8 + rand.Float64()*2.2
+			g.spawnParticlesEx(float32(t.x), float32(t.y), color.RGBA{200, 120, 255, 255}, 8, 3)
+			t.x += (rand.Float64()*2 - 1) * 140
+			t.y += (rand.Float64()*2 - 1) * 90
+			g.spawnParticlesEx(float32(t.x), float32(t.y), color.RGBA{90, 240, 255, 255}, 8, 3)
+		}
+	case 8:
+		// Deep Space: gentle zero-gravity drifting.
+		t.y += math.Sin(t.phase*1.3) * 0.7
 	}
 }
 
@@ -872,24 +1224,32 @@ func (g *Game) updateSettings() {
 		g.muted = !g.muted
 		g.save.Sound = !g.muted
 		g.saveProgress()
-	} else if g.buttonClicked(400, 460, 200, 52) {
+	} else if g.buttonClicked(400, 265, 200, 52) {
+		ebiten.SetFullscreen(!ebiten.IsFullscreen())
+	} else if g.buttonClicked(400, 500, 200, 52) {
 		g.screen = menuScreen
 	}
 }
 
 func (g *Game) updateResults() {
-	if g.level < totalLevels && g.buttonClicked(400, 360, 200, 52) {
-		g.startLevel(g.level + 1)
-	} else if g.buttonClicked(400, 425, 200, 52) {
+	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) || g.buttonClicked(400, 378, 200, 48) {
+		if g.level < totalLevels {
+			g.startLevel(g.level + 1)
+		} else {
+			g.screen = leaderboardScreen
+		}
+		return
+	}
+	if g.buttonClicked(400, 434, 200, 48) {
 		g.world = (g.level-1)/levelsPerWorld + 1
 		g.screen = levelScreen
-	} else if g.buttonClicked(400, 490, 200, 52) {
+	} else if g.buttonClicked(400, 490, 200, 48) {
 		g.screen = menuScreen
 	}
 }
 
 func (g *Game) updateGameOver() {
-	if g.buttonClicked(400, 360, 200, 52) {
+	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) || g.buttonClicked(400, 360, 200, 52) {
 		if g.survivalMode {
 			g.startSurvivalMode()
 		} else {
@@ -900,148 +1260,263 @@ func (g *Game) updateGameOver() {
 	}
 }
 
-func (g *Game) updateAchievements() {
-	if g.buttonClicked(400, 510, 200, 45) {
-		g.screen = menuScreen
+// registerHit updates the combo counters for a successful hit.
+func (g *Game) registerHit() {
+	g.combo++
+	if g.combo > g.maxCombo {
+		g.maxCombo = g.combo
 	}
-}
+	g.hits++
+	g.save.TotalHits++
 
-func (g *Game) updateLeaderboard() {
-	if g.buttonClicked(400, 510, 200, 45) {
-		g.screen = menuScreen
+	switch g.combo {
+	case 5, 10, 15, 20, 30, 40:
+		g.fx.flashScreen(colGold, 0.3)
+		g.triggerMessage(fmt.Sprintf("COMBO x%d!", g.combo))
 	}
 }
 
 func (g *Game) shoot(x, y float64) {
-	if !g.survivalMode && g.world > 1 && g.ammo <= 0 {
+	limited := !g.survivalMode && g.world > 1
+	if limited && g.ammo <= 0 {
+		g.soundEmpty()
 		return
 	}
-
-	if !g.survivalMode && g.world > 1 {
+	if limited {
 		g.ammo--
 	}
 
+	g.kick = 1.0
 	g.shots++
 	g.save.TotalShots++
 	g.soundShoot()
 
 	g.effects = append(g.effects, impactEffect{
-		x: float32(x), y: float32(y), duration: 0.12,
-		radius: 12, hit: false,
+		x: float32(x), y: float32(y), duration: 0.14,
+		radius: 14, hit: false,
 	})
-
-	hitSomething := false
 
 	for i := len(g.targets) - 1; i >= 0; i-- {
 		t := &g.targets[i]
-
 		if !t.visible {
 			continue
 		}
 
-		dx, dy := x-t.x, y-t.y
-		distance := math.Hypot(dx, dy)
-
-		if distance > float64(t.radius) {
+		distance := math.Hypot(x-t.x, y-t.y)
+		if distance > float64(t.radius)+3 {
 			continue
 		}
 
-		hitSomething = true
-		g.triggerScreenShake(0.18, 4.0)
+		g.handleHit(i, x, y, distance)
+		return
+	}
 
-		g.effects = append(g.effects, impactEffect{
-			x: float32(t.x), y: float32(t.y), duration: 0.28,
-			radius: t.radius + 8, hit: true,
-		})
+	if g.combo >= 3 {
+		g.fx.addPopup(x, y-16, "COMBO LOST", colDim, 1)
+	}
+	g.combo = 0
+}
 
-		g.spawnParticles(float32(t.x), float32(t.y), color.RGBA{255, 200, 100, 255}, 12)
+func (g *Game) handleHit(i int, shotX, shotY, distance float64) {
+	t := g.targets[i] // copy: the slice may change below
+	col := targetColor(t.kind)
 
-		if t.kind == hazardTarget {
-			g.combo = 0
-			g.score -= 30
-			if g.score < 0 {
-				g.score = 0
-			}
-			if g.survivalMode {
-				g.survivalLives--
-			}
+	g.triggerScreenShake(0.16, 3.5)
+	g.effects = append(g.effects, impactEffect{
+		x: float32(t.x), y: float32(t.y), duration: 0.3,
+		radius: t.radius + 10, hit: true,
+	})
+	g.spawnParticlesEx(float32(t.x), float32(t.y), col, 14, 4.5)
 
-			g.soundHazard()
-			g.targets = append(g.targets[:i], g.targets[i+1:]...)
-			g.triggerMessage("HAZARD! COMBO LOST (-30)")
-			return
+	switch t.kind {
+	case hazardTarget:
+		g.combo = 0
+		g.score -= 30
+		if g.score < 0 {
+			g.score = 0
 		}
-
-		if t.kind == bossTarget {
-			if distance > float64(t.radius)*0.32 {
-				g.triggerMessage("BOSS ARMOR! AIM FOR CORE")
-				return
-			}
-
-			g.combo++
-			if g.combo > g.maxCombo {
-				g.maxCombo = g.combo
-			}
-
-			g.hits++
-			g.save.TotalHits++
-			t.hp--
-			pts := 75 * (1 + g.combo/5)
-			g.score += pts
-			g.soundHit()
-			g.triggerMessage(fmt.Sprintf("CORE HIT! +%d (COMBO %dx)", pts, g.combo))
-
-			if t.hp <= 0 {
-				g.targets = append(g.targets[:i], g.targets[i+1:]...)
-				g.score += 750
-				g.soundWin()
-				g.triggerMessage("BOSS DEFEATED! +750 PTS")
-			}
-			g.checkAchievements()
-			return
+		if g.survivalMode {
+			g.survivalLives--
 		}
+		g.soundHazard()
+		g.removeTarget(i)
+		g.fx.addPopup(t.x, t.y-float64(t.radius), "-30", colRed, 2)
+		g.fx.flashScreen(color.RGBA{255, 40, 60, 255}, 0.5)
+		g.triggerScreenShake(0.3, 8)
+		g.triggerMessage("HAZARD! COMBO LOST (-30)")
+		return
 
-		g.combo++
-		if g.combo > g.maxCombo {
-			g.maxCombo = g.combo
-		}
+	case bossTarget:
+		g.handleBossHit(i, shotX, shotY, distance)
+		return
 
-		g.hits++
-		g.save.TotalHits++
-		g.soundHit()
-
-		basePts := 25
-		switch t.kind {
-		case bonusTarget:
-			basePts = 150
-		case ammoTarget:
-			basePts = 40
-			g.ammo += 4
-			g.triggerMessage("AMMO BONUS! +4 SHOTS")
-		case armoredTarget:
-			t.hp--
-			if t.hp > 0 {
-				g.score += 15 * (1 + g.combo/5)
-				g.triggerMessage("ARMOR DAMAGED!")
-				return
-			}
-			basePts = 60
-		case fastTarget:
-			basePts = 75
-		case fadingTarget:
-			basePts = 50
-		}
-
-		earned := basePts * (1 + g.combo/4)
-		g.score += earned
-		g.targets = append(g.targets[:i], g.targets[i+1:]...)
+	case bombTarget:
+		g.registerHit()
+		g.detonateBomb(i)
 		g.checkAchievements()
 		return
 	}
 
-	if !hitSomething {
-		g.combo = 0
+	g.registerHit()
+	perfect := distance <= float64(t.radius)*0.25
+	basePts := 25
+
+	switch t.kind {
+	case bonusTarget:
+		basePts = 150
+	case ammoTarget:
+		basePts = 40
+		g.ammo += 4
+		g.fx.addPopup(t.x, t.y+float64(t.radius)+6, "+4 AMMO", colCyan, 1)
+	case armoredTarget:
+		g.targets[i].hp--
+		g.targets[i].hitFlash = 0.15
+		if g.targets[i].hp > 0 {
+			g.score += 15 * (1 + g.combo/5)
+			g.soundDeflect()
+			g.fx.addPopup(t.x, t.y-float64(t.radius), "ARMOR!", color.RGBA{240, 150, 60, 255}, 1)
+			return
+		}
+		basePts = 60
+	case fastTarget:
+		basePts = 75
+	case fadingTarget:
+		basePts = 50
+	case freezeTarget:
+		basePts = 60
+		g.freezeLeft = 4.0
+		g.fx.flashScreen(color.RGBA{150, 220, 255, 255}, 0.6)
+		g.triggerMessage("TIME FREEZE! 4 SECONDS")
+		g.soundFreeze()
 	}
+
+	if perfect {
+		basePts += 15
+		g.perfects++
+		g.fx.addPopup(t.x, t.y-float64(t.radius)-18, "PERFECT!", colGold, 1)
+		g.soundPerfect()
+	} else {
+		g.soundHitCombo()
+	}
+
+	earned := basePts * (1 + g.combo/4)
+	g.score += earned
+	g.removeTarget(i)
+	g.fx.addPopup(t.x, t.y-float64(t.radius), fmt.Sprintf("+%d", earned), col, 1.5)
+	g.checkAchievements()
+}
+
+func (g *Game) detonateBomb(i int) {
+	bx, by := g.targets[i].x, g.targets[i].y
+	g.removeTarget(i)
+
+	const blastRadius = 175.0
+	g.effects = append(g.effects, impactEffect{
+		x: float32(bx), y: float32(by), duration: 0.5,
+		radius: blastRadius, hit: true,
+	})
+	g.spawnParticlesEx(float32(bx), float32(by), color.RGBA{255, 150, 50, 255}, 60, 8)
+	g.fx.flashScreen(color.RGBA{255, 180, 80, 255}, 0.8)
+	g.triggerScreenShake(0.4, 10)
+	g.soundBoom()
+
+	total := 0
+	for j := len(g.targets) - 1; j >= 0; j-- {
+		o := g.targets[j]
+		if o.kind == bossTarget {
+			continue
+		}
+		if math.Hypot(o.x-bx, o.y-by) > blastRadius {
+			continue
+		}
+		if o.kind != hazardTarget {
+			pts := 30 * (1 + g.combo/4)
+			g.score += pts
+			total += pts
+			g.fx.addPopup(o.x, o.y-float64(o.radius), fmt.Sprintf("+%d", pts), colGold, 1)
+			if o.kind == ammoTarget {
+				g.ammo += 4
+			}
+		}
+		g.spawnParticlesEx(float32(o.x), float32(o.y), targetColor(o.kind), 12, 5)
+		g.removeTarget(j)
+	}
+	g.triggerMessage(fmt.Sprintf("BOOM! +%d PTS", total))
+}
+
+func (g *Game) handleBossHit(i int, shotX, shotY, distance float64) {
+	b := &g.targets[i]
+	coreRadius := float64(b.radius) * 0.36
+
+	if distance > coreRadius {
+		b.hitFlash = 0.08
+		g.spawnParticlesEx(float32(shotX), float32(shotY), color.RGBA{200, 200, 255, 255}, 8, 3)
+		g.fx.addPopup(shotX, shotY-14, "ARMOR", colDim, 1)
+		g.soundDeflect()
+		g.triggerMessage("BOSS ARMOR! AIM FOR THE GLOWING CORE")
+		return
+	}
+
+	g.registerHit()
+	b.hp--
+	b.hitFlash = 0.2
+
+	pts := 75 * (1 + g.combo/5)
+	if distance <= coreRadius*0.45 {
+		pts += 50
+		g.perfects++
+		g.fx.addPopup(shotX, shotY-34, "PERFECT!", colGold, 1)
+		g.soundPerfect()
+	} else {
+		g.soundHitCombo()
+	}
+	g.score += pts
+	g.fx.addPopup(shotX, shotY-14, fmt.Sprintf("+%d", pts), colGold, 2)
+	g.triggerScreenShake(0.25, 7)
+
+	if b.hp <= 0 {
+		g.killBoss(i)
+		g.checkAchievements()
+		return
+	}
+
+	if !b.enraged && b.hp*2 <= b.maxHP {
+		b.enraged = true
+		g.fx.flashScreen(colRed, 0.6)
+		g.triggerScreenShake(0.5, 9)
+		g.triggerMessage("THE BOSS IS ENRAGED!")
+	}
+	if b.stage < 1 && b.hp*3 <= b.maxHP*2 {
+		b.stage = 1
+		g.pendingMinions += 2
+	}
+	if b.stage < 2 && b.hp*3 <= b.maxHP {
+		b.stage = 2
+		g.pendingMinions += 2
+	}
+	g.checkAchievements()
+}
+
+func (g *Game) killBoss(i int) {
+	b := g.targets[i]
+	g.score += 750
+
+	g.spawnParticlesEx(float32(b.x), float32(b.y), color.RGBA{255, 220, 120, 255}, 60, 9)
+	g.spawnParticlesEx(float32(b.x), float32(b.y), color.RGBA{255, 90, 90, 255}, 40, 7)
+	g.spawnParticlesEx(float32(b.x), float32(b.y), color.RGBA{190, 120, 255, 255}, 40, 6)
+	g.effects = append(g.effects, impactEffect{
+		x: float32(b.x), y: float32(b.y), duration: 0.7,
+		radius: 220, hit: true,
+	})
+	g.fx.flashScreen(colWhite, 0.9)
+	g.fx.addPopup(b.x, b.y, "BOSS DEFEATED  +750", colGold, 3)
+	g.triggerScreenShake(0.6, 12)
+	g.triggerMessage("BOSS DEFEATED! +750 PTS")
+	g.soundWin()
+	g.unlockAchievement("boss_1")
+
+	// Any reinforcements disappear together with the boss.
+	g.targets = nil
 }
 
 func (g *Game) finishLevel() {
@@ -1049,20 +1524,33 @@ func (g *Game) finishLevel() {
 	if g.shots > 0 {
 		accuracy = g.hits * 100 / g.shots
 	}
+	if accuracy > 100 {
+		accuracy = 100
+	}
 
+	g.timeBonus = int(math.Max(0, g.timer)) * 10
+	g.score += g.timeBonus
+
+	timeFrac := 0.0
+	if g.timerMax > 0 {
+		timeFrac = g.timer / g.timerMax
+	}
 	stars := 1
-	if accuracy >= 55 && g.timer > 5 {
+	if accuracy >= 50 && timeFrac >= 0.15 {
 		stars = 2
 	}
-	if accuracy >= 80 && g.timer > 10 {
+	if accuracy >= 75 && timeFrac >= 0.30 {
 		stars = 3
 	}
+	g.lastStars = stars
+	g.lastAccuracy = accuracy
 
 	if stars > g.save.Stars[g.level] {
 		g.save.Stars[g.level] = stars
 	}
 
-	if g.score > g.save.BestScores[g.level] {
+	g.newBest = g.score > g.save.BestScores[g.level]
+	if g.newBest {
 		g.save.BestScores[g.level] = g.score
 	}
 
@@ -1070,472 +1558,32 @@ func (g *Game) finishLevel() {
 		g.save.UnlockedLevel = g.level + 1
 	}
 
-	if g.level == totalLevels && !g.save.Achievements["matrix_beat"] {
-		g.save.Achievements["matrix_beat"] = true
-		g.triggerMessage("ACHIEVEMENT: TRANSCENDENT (BEAT MATRIX)")
+	if stars == 3 {
+		g.unlockAchievement("three_stars")
 	}
+	if g.level == 25 {
+		g.unlockAchievement("world_5")
+	}
+	if g.level == totalLevels {
+		g.unlockAchievement("matrix_beat")
+	}
+
+	// Celebration confetti.
+	for k := 0; k < 8; k++ {
+		cx := float32(80 + k*120)
+		c := color.RGBA{255, 215, 90, 255}
+		if k%3 == 1 {
+			c = color.RGBA{90, 220, 255, 255}
+		} else if k%3 == 2 {
+			c = color.RGBA{255, 140, 255, 255}
+		}
+		g.spawnParticlesEx(cx, 120, c, 14, 5)
+	}
+
 	g.soundWin()
 	g.checkAchievements()
 	g.recordCurrentScore()
 	g.saveProgress()
+	g.resultStart = g.fx.t
 	g.screen = resultScreen
-}
-
-func (g *Game) Draw(dst *ebiten.Image) {
-	dst.Fill(color.RGBA{13, 18, 31, 255})
-
-	switch g.screen {
-	case nameScreen:
-		g.drawNameScreen(dst)
-	case menuScreen:
-		g.drawMenu(dst)
-	case worldScreen:
-		g.drawWorlds(dst)
-	case levelScreen:
-		g.drawLevels(dst)
-	case playScreen:
-		g.drawPlaying(dst)
-	case pauseScreen:
-		g.drawPlaying(dst)
-		g.drawPanel(dst, "PAUSED", "Click RESUME to continue")
-		g.drawButton(dst, 400, 355, 200, 52, "RESUME")
-		g.drawButton(dst, 400, 420, 200, 52, "MAIN MENU")
-	case settingsScreen:
-		g.drawSettings(dst)
-	case resultScreen:
-		g.drawResults(dst)
-	case gameOverScreen:
-		g.drawPanel(dst, "GAME OVER", "Try again and improve your accuracy.")
-		g.drawButton(dst, 400, 360, 200, 52, "RETRY")
-		g.drawButton(dst, 400, 425, 200, 52, "MAIN MENU")
-	case achievementsScreen:
-		g.drawAchievements(dst)
-	case leaderboardScreen:
-		g.drawLeaderboard(dst)
-	}
-
-	g.drawCrosshair(dst)
-}
-
-func (g *Game) drawNameScreen(dst *ebiten.Image) {
-	g.drawCentered(dst, "WELCOME TO HELWAN SHOOTER", 105, color.RGBA{90, 220, 255, 255})
-	g.drawCentered(dst, "ENTER YOUR PLAYER NAME", 175, color.White)
-	g.drawCentered(dst, "Existing names load their saved campaign.", 215, color.RGBA{180, 195, 215, 255})
-	g.drawCentered(dst, "New names start a separate profile.", 245, color.RGBA{180, 195, 215, 255})
-	ebitenutil.DrawRect(dst, 300, 295, 400, 58, color.RGBA{35, 49, 73, 255})
-	ebitenutil.DrawRect(dst, 300, 295, 400, 2, color.RGBA{65, 190, 225, 255})
-	shownName := g.playerNameInput
-	if shownName == "" {
-		shownName = "Type name here..."
-	}
-	g.drawCentered(dst, shownName, 318, color.White)
-	g.drawButton(dst, 400, 390, 200, 52, "CONTINUE")
-	if g.playerData.PlayerName != "" {
-		g.drawCentered(dst, fmt.Sprintf("LAST PLAYER: %s", g.playerData.PlayerName), 470, color.RGBA{155, 190, 210, 255})
-	}
-	g.drawCentered(dst, "TYPE NAME, THEN PRESS ENTER  |  BACKSPACE: DELETE", 530, color.RGBA{140, 155, 175, 255})
-	if time.Now().Before(g.messageTill) && g.message != "" {
-		g.drawCentered(dst, g.message, 570, color.RGBA{255, 150, 130, 255})
-	}
-}
-
-func (g *Game) drawMenu(dst *ebiten.Image) {
-	g.drawCentered(dst, "HELWAN SHOOTER", 95, color.RGBA{90, 220, 255, 255})
-	g.drawCentered(dst, "COMPETITIVE EDITION", 135, color.White)
-
-	g.drawButton(dst, 400, 190, 200, 45, "PLAY CAMPAIGN")
-	g.drawButton(dst, 400, 245, 200, 45, "LEVEL SELECT")
-	g.drawButton(dst, 400, 300, 200, 45, "SURVIVAL MODE")
-	g.drawButton(dst, 400, 355, 200, 45, "LEADERBOARD")
-	g.drawButton(dst, 400, 410, 200, 45, "ACHIEVEMENTS")
-	g.drawButton(dst, 400, 465, 200, 45, "SETTINGS")
-	g.drawButton(dst, 400, 520, 200, 38, "CHANGE PLAYER")
-	if g.playerData.PlayerName != "" {
-		g.drawCentered(dst, fmt.Sprintf("PLAYER: %s", g.playerData.PlayerName), 165, color.RGBA{170, 205, 225, 255})
-	}
-	g.drawCentered(dst, fmt.Sprintf("DAILY SEED HASH: %s", g.getDailyHash()), 570, color.RGBA{140, 200, 160, 255})
-	g.drawCentered(dst, "ESC: PAUSE / BACK     LEFT CLICK: SHOOT", 610, color.RGBA{140, 155, 175, 255})
-}
-
-func (g *Game) getDailyHash() string {
-	h := sha256.Sum256([]byte(fmt.Sprintf("%d", g.dailySeed)))
-	return hex.EncodeToString(h[:4])
-}
-
-func (g *Game) drawWorlds(dst *ebiten.Image) {
-	g.drawCentered(dst, "CHOOSE YOUR WORLD", 70, color.White)
-
-	for i := 0; i < worldCount; i++ {
-		y := 135 + i*88
-		unlocked := g.save.UnlockedLevel >= i*levelsPerWorld+1
-
-		label := fmt.Sprintf("%d. %s", i+1, worldNames[i])
-		col := color.RGBA{85, 220, 255, 255}
-
-		if !unlocked {
-			label += " [LOCKED]"
-			col = color.RGBA{100, 110, 125, 255}
-		}
-
-		g.drawTextAt(dst, label, 170, y, col)
-		g.drawTextAt(dst, worldDescriptions[i], 194, y+29, color.RGBA{155, 170, 190, 255})
-		g.drawButton(dst, 745, y-17, 120, 42, "OPEN")
-	}
-
-	g.drawButton(dst, 40, 575, 150, 45, "BACK")
-}
-
-func (g *Game) drawLevels(dst *ebiten.Image) {
-	g.drawCentered(dst, fmt.Sprintf("WORLD %d: %s", g.world, worldNames[g.world-1]), 75, color.White)
-
-	for i := 0; i < levelsPerWorld; i++ {
-		level := (g.world-1)*levelsPerWorld + i + 1
-		x := 155 + (i%3)*235
-		y := 170 + (i/3)*135
-
-		label := fmt.Sprintf("STAGE %02d", level)
-		if level > g.save.UnlockedLevel {
-			label += " LOCKED"
-		}
-
-		g.drawButton(dst, x, y, 190, 62, label)
-		g.drawTextAt(dst, fmt.Sprintf("BEST %d   STARS %s", g.save.BestScores[level], starString(g.save.Stars[level])), x+5, y+78, color.RGBA{235, 205, 90, 255})
-	}
-
-	g.drawButton(dst, 40, 575, 150, 45, "WORLDS")
-}
-
-func (g *Game) drawPlaying(dst *ebiten.Image) {
-	g.drawWorldBackground(dst)
-
-	ebitenutil.DrawRect(dst, 0, 105, screenW, 3, color.RGBA{50, 70, 95, 255})
-	ebitenutil.DrawRect(dst, 0, screenH-35, screenW, 35, color.RGBA{25, 32, 49, 255})
-
-	if g.survivalMode {
-		g.drawTextAt(dst, fmt.Sprintf("SURVIVAL MODE | LIVES: %d", g.survivalLives), 25, 25, color.RGBA{255, 100, 100, 255})
-	} else {
-		g.drawTextAt(dst, fmt.Sprintf("WORLD %d / STAGE %02d", g.world, g.level), 25, 25, color.White)
-		g.drawTextAt(dst, fmt.Sprintf("WAVE %d/%d", g.wave, g.wavesTotal), 25, 70, color.White)
-	}
-
-	g.drawTextAt(dst, fmt.Sprintf("SCORE %05d", g.score), 290, 25, color.RGBA{255, 220, 95, 255})
-	g.drawTextAt(dst, fmt.Sprintf("COMBO %dx", g.combo), 290, 70, color.RGBA{255, 140, 255, 255})
-
-	ammoLabel := fmt.Sprintf("AMMO %02d", g.ammo)
-	if g.world == 1 || g.survivalMode {
-		ammoLabel = "AMMO INFINITE"
-	}
-
-	g.drawTextAt(dst, ammoLabel, 520, 25, color.RGBA{255, 150, 130, 255})
-	g.drawTextAt(dst, fmt.Sprintf("TIME %02d", int(math.Ceil(g.timer))), 720, 25, color.RGBA{120, 230, 255, 255})
-
-	for _, t := range g.targets {
-		if !t.visible {
-			continue
-		}
-
-		x, y := float32(t.x), float32(t.y)
-
-		switch t.kind {
-		case normalTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{210, 220, 230, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.72, color.RGBA{70, 155, 220, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.43, color.RGBA{235, 80, 90, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.16, color.RGBA{255, 235, 150, 255}, true)
-		case bonusTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{255, 205, 55, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.55, color.RGBA{255, 245, 170, 255}, true)
-			g.drawTextAt(dst, "+", int(x)-3, int(y)-5, color.RGBA{120, 75, 0, 255})
-		case hazardTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{220, 55, 75, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.52, color.RGBA{80, 20, 35, 255}, true)
-			g.drawTextAt(dst, "!", int(x)-3, int(y)-5, color.White)
-		case armoredTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{220, 135, 55, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.66, color.RGBA{90, 100, 120, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.3, color.RGBA{240, 220, 170, 255}, true)
-			g.drawTextAt(dst, fmt.Sprintf("%d", t.hp), int(x)-3, int(y)-5, color.White)
-		case fastTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{65, 235, 205, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.48, color.RGBA{20, 100, 100, 255}, true)
-		case ammoTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{80, 175, 255, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.58, color.RGBA{210, 240, 255, 255}, true)
-			g.drawTextAt(dst, "A", int(x)-4, int(y)-5, color.RGBA{20, 65, 110, 255})
-		case fadingTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{150, 80, 220, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.5, color.RGBA{210, 170, 255, 255}, true)
-			g.drawTextAt(dst, "F", int(x)-4, int(y)-5, color.White)
-		case bossTarget:
-			vector.DrawFilledCircle(dst, x, y, t.radius, color.RGBA{125, 65, 190, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.78, color.RGBA{55, 35, 95, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.52, color.RGBA{235, 75, 100, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.32, color.RGBA{255, 225, 120, 255}, true)
-			vector.DrawFilledCircle(dst, x, y, t.radius*0.13, color.RGBA{255, 255, 235, 255}, true)
-			g.drawTextAt(dst, fmt.Sprintf("BOSS HP %d/%d", t.hp, t.maxHP), int(x)-45, int(y)+int(t.radius)+20, color.White)
-		}
-	}
-
-	for _, p := range g.particles {
-		vector.DrawFilledCircle(dst, p.x, p.y, p.size, p.col, true)
-	}
-
-	for _, e := range g.effects {
-		progress := float32(e.age / e.duration)
-		radius := e.radius * progress
-		effectColor := color.RGBA{255, 235, 150, 255}
-		if e.hit {
-			effectColor = color.RGBA{255, 105, 75, 255}
-		}
-		vector.StrokeCircle(dst, e.x, e.y, radius, 2, effectColor, false)
-	}
-
-	if time.Now().Before(g.messageTill) {
-		g.drawCentered(dst, g.message, 130, color.RGBA{255, 235, 150, 255})
-	}
-}
-
-func (g *Game) drawWorldBackground(dst *ebiten.Image) {
-	var sky, far, ground, accent color.RGBA
-
-	switch g.world {
-	case 1:
-		sky = color.RGBA{44, 34, 43, 255}
-		far = color.RGBA{112, 75, 65, 255}
-		ground = color.RGBA{165, 112, 65, 255}
-		accent = color.RGBA{255, 194, 105, 255}
-	case 2:
-		sky = color.RGBA{12, 18, 48, 255}
-		far = color.RGBA{27, 43, 82, 255}
-		ground = color.RGBA{17, 24, 46, 255}
-		accent = color.RGBA{65, 235, 230, 255}
-	case 3:
-		sky = color.RGBA{10, 39, 43, 255}
-		far = color.RGBA{22, 86, 67, 255}
-		ground = color.RGBA{12, 48, 42, 255}
-		accent = color.RGBA{115, 255, 125, 255}
-	case 4:
-		sky = color.RGBA{28, 53, 82, 255}
-		far = color.RGBA{80, 132, 163, 255}
-		ground = color.RGBA{37, 73, 102, 255}
-		accent = color.RGBA{185, 240, 255, 255}
-	case 5:
-		sky = color.RGBA{47, 15, 25, 255}
-		far = color.RGBA{101, 33, 35, 255}
-		ground = color.RGBA{45, 22, 30, 255}
-		accent = color.RGBA{255, 100, 35, 255}
-	case 6:
-		sky = color.RGBA{18, 12, 38, 255}
-		far = color.RGBA{60, 35, 100, 255}
-		ground = color.RGBA{25, 15, 50, 255}
-		accent = color.RGBA{180, 100, 255, 255}
-	case 7:
-		sky = color.RGBA{30, 30, 35, 255}
-		far = color.RGBA{70, 75, 85, 255}
-		ground = color.RGBA{40, 42, 50, 255}
-		accent = color.RGBA{255, 140, 50, 255}
-	case 8:
-		sky = color.RGBA{5, 8, 20, 255}
-		far = color.RGBA{20, 30, 60, 255}
-		ground = color.RGBA{10, 15, 30, 255}
-		accent = color.RGBA{100, 220, 255, 255}
-	case 9:
-		sky = color.RGBA{25, 10, 35, 255}
-		far = color.RGBA{65, 25, 85, 255}
-		ground = color.RGBA{30, 12, 45, 255}
-		accent = color.RGBA{255, 230, 80, 255}
-	default:
-		sky = color.RGBA{5, 20, 10, 255}
-		far = color.RGBA{10, 70, 30, 255}
-		ground = color.RGBA{8, 35, 15, 255}
-		accent = color.RGBA{50, 255, 100, 255}
-	}
-
-	dst.Fill(sky)
-	vector.DrawFilledCircle(dst, 820, 180, 82, color.RGBA{accent.R, accent.G, accent.B, 55}, true)
-	ebitenutil.DrawRect(dst, 0, 440, screenW, 175, ground)
-
-	switch g.world {
-	case 1:
-		for i := 0; i < 7; i++ {
-			x := float64(i*170 - 40)
-			vector.DrawFilledCircle(dst, float32(x+55), 435, 95, far, true)
-		}
-		for i := 0; i < 4; i++ {
-			ebitenutil.DrawRect(dst, float64(80+i*250), 385, 35, 75, far)
-		}
-	case 2:
-		for i := 0; i < 12; i++ {
-			h := float64(65 + (i*37)%150)
-			x := float64(i * 88)
-			ebitenutil.DrawRect(dst, x, 440-h, 58, h, far)
-			for wy := 455 - h; wy < 430; wy += 22 {
-				ebitenutil.DrawRect(dst, x+12, wy, 7, 5, accent)
-				ebitenutil.DrawRect(dst, x+34, wy, 7, 5, accent)
-			}
-		}
-	case 3:
-		for i := 0; i < 9; i++ {
-			x := float32(i*125 + 25)
-			vector.DrawFilledCircle(dst, x, 420, 52, far, true)
-			ebitenutil.DrawRect(dst, float64(x)-9, 410, 18, 70, far)
-			vector.DrawFilledCircle(dst, x+26, 385, 23, accent, true)
-		}
-	case 4:
-		for i := 0; i < 8; i++ {
-			x := float64(i*145 - 20)
-			vector.DrawFilledCircle(dst, float32(x+65), 438, 85, far, true)
-		}
-		for i := 0; i < 7; i++ {
-			ebitenutil.DrawRect(dst, float64(i*155+15), 455, 95, 4, accent)
-		}
-	case 5, 9:
-		for i := 0; i < 8; i++ {
-			x := float64(i*145 - 25)
-			vector.DrawFilledCircle(dst, float32(x+70), 440, 88, far, true)
-		}
-		for i := 0; i < 6; i++ {
-			ebitenutil.DrawRect(dst, float64(i*180+20), 472+float64(i%2*10), 95, 5, accent)
-		}
-	case 6, 8:
-		for i := 0; i < 6; i++ {
-			x := float64(i*180 + 50)
-			ebitenutil.DrawRect(dst, x, 360, 40, 80, far)
-		}
-	case 7:
-		for i := 0; i < 10; i++ {
-			x := float64(i * 100)
-			ebitenutil.DrawRect(dst, x, 340, 60, 100, far)
-			ebitenutil.DrawRect(dst, x+20, 320, 20, 30, accent)
-		}
-	default:
-		for i := 0; i < 15; i++ {
-			x := float64(i * 70)
-			ebitenutil.DrawRect(dst, x, 350, 30, 90, far)
-			ebitenutil.DrawRect(dst, x+10, 370, 10, 10, accent)
-		}
-	}
-
-	for y := 470; y < screenH-35; y += 34 {
-		ebitenutil.DrawRect(dst, 0, float64(y), screenW, 1, color.RGBA{accent.R, accent.G, accent.B, 45})
-	}
-}
-
-func (g *Game) drawResults(dst *ebiten.Image) {
-	accuracy := 0
-	if g.shots > 0 {
-		accuracy = g.hits * 100 / g.shots
-	}
-
-	g.drawPanel(dst, "STAGE CLEARED!", fmt.Sprintf("Score %d   Accuracy %d%%   Stars %s", g.score, accuracy, starString(g.save.Stars[g.level])))
-
-	if g.level < totalLevels {
-		g.drawButton(dst, 400, 360, 200, 52, "NEXT STAGE")
-	} else {
-		g.drawButton(dst, 400, 360, 200, 52, "CAMPAIGN COMPLETE")
-	}
-
-	g.drawButton(dst, 400, 425, 200, 52, "LEVEL SELECT")
-	g.drawButton(dst, 400, 490, 200, 52, "MAIN MENU")
-}
-
-func (g *Game) drawSettings(dst *ebiten.Image) {
-	g.drawCentered(dst, "SETTINGS & STATISTICS", 105, color.White)
-
-	sound := "SOUND: ON"
-	if g.muted {
-		sound = "SOUND: OFF"
-	}
-	g.drawButton(dst, 400, 200, 200, 52, sound)
-
-	g.drawCentered(dst, fmt.Sprintf("TOTAL SHOTS: %d", g.save.TotalShots), 305, color.RGBA{190, 210, 230, 255})
-	g.drawCentered(dst, fmt.Sprintf("TOTAL HITS: %d", g.save.TotalHits), 340, color.RGBA{190, 210, 230, 255})
-
-	accuracy := 0
-	if g.save.TotalShots > 0 {
-		accuracy = g.save.TotalHits * 100 / g.save.TotalShots
-	}
-
-	g.drawCentered(dst, fmt.Sprintf("OVERALL ACCURACY: %d%%", accuracy), 375, color.RGBA{190, 210, 230, 255})
-	g.drawButton(dst, 400, 460, 200, 52, "BACK")
-}
-
-func (g *Game) drawAchievements(dst *ebiten.Image) {
-	g.drawCentered(dst, "ACHIEVEMENTS", 70, color.White)
-	g.drawCentered(dst, fmt.Sprintf("High Roller (1000+ pts): %v", g.save.Achievements["score_1k"]), 160, color.RGBA{200, 220, 255, 255})
-	g.drawCentered(dst, fmt.Sprintf("Combo Master (5x combo): %v", g.save.Achievements["combo_5"]), 210, color.RGBA{200, 220, 255, 255})
-	g.drawCentered(dst, fmt.Sprintf("Transcendent (Beat Matrix): %v", g.save.Achievements["matrix_beat"]), 260, color.RGBA{200, 220, 255, 255})
-	g.drawButton(dst, 400, 510, 200, 45, "BACK")
-}
-
-func (g *Game) drawLeaderboard(dst *ebiten.Image) {
-	g.drawCentered(dst, "LOCAL LEADERBOARD - TOP 10", 70, color.White)
-	if len(g.localLeaderboard) == 0 {
-		g.drawCentered(dst, "No scores recorded yet. Finish a level to appear here.", 160, color.RGBA{190, 205, 220, 255})
-	}
-	for i, entry := range g.localLeaderboard {
-		text := fmt.Sprintf("%d. %-15s %d PTS", i+1, entry.Name, entry.Score)
-		g.drawCentered(dst, text, 140+i*35, color.RGBA{235, 220, 120, 255})
-	}
-	g.drawButton(dst, 400, 510, 200, 45, "BACK")
-}
-
-func (g *Game) drawPanel(dst *ebiten.Image, title, subtitle string) {
-	ebitenutil.DrawRect(dst, 190, 205, 620, 330, color.RGBA{24, 32, 51, 250})
-	ebitenutil.DrawRect(dst, 190, 205, 620, 3, color.RGBA{70, 205, 255, 255})
-	g.drawCentered(dst, title, 275, color.RGBA{100, 225, 255, 255})
-	g.drawCentered(dst, subtitle, 315, color.White)
-}
-
-func (g *Game) drawButton(dst *ebiten.Image, x, y, w, h int, label string) {
-	hover := g.cursorX >= x && g.cursorX <= x+w && g.cursorY >= y && g.cursorY <= y+h
-	fill := color.RGBA{35, 49, 73, 255}
-	if hover {
-		fill = color.RGBA{38, 105, 135, 255}
-	}
-	ebitenutil.DrawRect(dst, float64(x), float64(y), float64(w), float64(h), fill)
-	ebitenutil.DrawRect(dst, float64(x), float64(y), float64(w), 2, color.RGBA{65, 190, 225, 255})
-	g.drawTextAt(dst, label, x+12, y+h/2-4, color.White)
-}
-
-func (g *Game) drawCentered(dst *ebiten.Image, s string, y int, c color.Color) {
-	x := (screenW - len(s)*8) / 2
-	if x < 5 {
-		x = 5
-	}
-	g.drawTextAt(dst, s, x, y, c)
-}
-
-func (g *Game) drawTextAt(dst *ebiten.Image, s string, x, y int, c color.Color) {
-	_ = c
-	ebitenutil.DebugPrintAt(dst, s, x, y)
-}
-
-func (g *Game) drawCrosshair(dst *ebiten.Image) {
-	if g.screen != playScreen {
-		return
-	}
-	x, y := float32(g.cursorX), float32(g.cursorY)
-	vector.StrokeLine(dst, x-13, y, x-4, y, 2, color.White, false)
-	vector.StrokeLine(dst, x+4, y, x+13, y, 2, color.White, false)
-	vector.StrokeLine(dst, x, y-13, x, y-4, 2, color.White, false)
-	vector.StrokeLine(dst, x, y+4, x, y+13, 2, color.White, false)
-	vector.StrokeCircle(dst, x, y, 17, 1, color.White, false)
-}
-
-func starString(n int) string {
-	switch n {
-	case 1:
-		return "*--"
-	case 2:
-		return "**-"
-	case 3:
-		return "***"
-	default:
-		return "---"
-	}
-}
-
-func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
-	return screenW, screenH
 }

@@ -10,12 +10,14 @@ Helwan Shooter is a mouse-aim arcade target-shooting game written in Go using Eb
 
 ## Gameplay
 
-- 25 stages across 5 worlds.
-- Multiple waves in regular stages, with a boss fight at the end of each world.
-- Bosses have a vulnerable core; hitting the outer armor does not damage them.
-- Different target types, including moving, fading, armored, fast, bonus, hazard, and ammunition targets.
-- Limited ammunition and a countdown timer.
-- Three-star stage results, best scores, unlocked-stage progress, and saved statistics.
+- 50 stages across 10 worlds, each with its own look, ambient effects and mechanics.
+- Multiple waves per stage, plus a boss fight at the end of every world.
+- Bosses have a glowing core: armor deflects shots, the core takes damage. Bosses enrage at half health and call reinforcements.
+- Target types: normal, bonus, armored, fast, fading, ammo, hazard, **freeze** (stops time) and **bomb** (chain-clears nearby targets).
+- Hazards can be dodged: clear every other target and they vanish for a bonus.
+- Perfect center shots, combo multipliers, wave time bonuses and supply drops.
+- Survival mode with ramping difficulty, bonus time and extra lives.
+- Three-star results, best scores, 9 achievements, per-player profiles and a local leaderboard.
 
 ## Controls
 
@@ -23,7 +25,9 @@ Helwan Shooter is a mouse-aim arcade target-shooting game written in Go using Eb
 |---|---|
 | Aim | Move the mouse |
 | Shoot | Left mouse button |
-| Pause | `Escape` |
+| Pause / back | `Escape` |
+| Fullscreen | `F11` |
+| Confirm on result / game over screens | `Enter` |
 
 ## Requirements
 
